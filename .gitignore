@@ -1,0 +1,8 @@
+.env 
+__pycache__/ 
+*.pyc 
+*.log 
+*.db 
+.vscode/ 
+.idea/ 
+lexibot.log 

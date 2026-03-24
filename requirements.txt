@@ -1,0 +1,3 @@
+vk-api 
+asyncpg 
+python-dotenv 
