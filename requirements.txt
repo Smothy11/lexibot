@@ -1,3 +1,7 @@
+asyncio
 vk-api 
-asyncpg 
-python-dotenv 
+random 
+os
+typing
+dotenv
+asyncpg
