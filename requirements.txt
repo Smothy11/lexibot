@@ -4,4 +4,3 @@ random
 os
 typing
 dotenv
-asyncpg

@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-LexiBot - Терминологический бот для ВКонтакте
-С функциями: поиск, тест, избранное
+LexiBot - Терминологический бот для ВКонтакте (без PostgreSQL)
 """
 
 import asyncio
 import random
 import os
+import json
 from typing import Dict, Any, Optional, List
 from datetime import datetime
 
@@ -15,167 +15,144 @@ try:
     import vk_api
     from vk_api.bot_longpoll import VkBotLongPoll, VkBotEventType
     from vk_api.keyboard import VkKeyboard, VkKeyboardColor
-    import asyncpg
     from dotenv import load_dotenv
 except ImportError as e:
-    print(f"Ошибка импорта: {e}. Установите: pip install vk-api asyncpg python-dotenv")
+    print(f"Ошибка импорта: {e}")
     exit(1)
 
 load_dotenv()
 
-# ============================================================
-# КОНФИГУРАЦИЯ
-# ============================================================
 VK_TOKEN = os.getenv('VK_TOKEN', '')
 GROUP_ID = int(os.getenv('GROUP_ID', '0'))
-DB_CONFIG = {
-    'host': os.getenv('DB_HOST', 'localhost'),
-    'port': os.getenv('DB_PORT', '5432'),
-    'user': os.getenv('DB_USER', 'postgres'),
-    'password': os.getenv('DB_PASSWORD', ''),
-    'database': os.getenv('DB_NAME', 'lexibot')
-}
 
 if not VK_TOKEN or GROUP_ID == 0:
     print("Ошибка: заполните VK_TOKEN и GROUP_ID в .env")
     exit(1)
 
+DATA_DIR = "data"
+TERMS_FILE = os.path.join(DATA_DIR, "terms.json")
+USERS_FILE = os.path.join(DATA_DIR, "users.json")
 
-# ============================================================
-# БАЗА ДАННЫХ
-# ============================================================
+os.makedirs(DATA_DIR, exist_ok=True)
+
 class Database:
     def __init__(self):
-        self.pool = None
+        self.terms = {}
+        self.users = {}
+        self._load_data()
+
+    def _load_data(self):
+        if os.path.exists(TERMS_FILE):
+            with open(TERMS_FILE, 'r', encoding='utf-8') as f:
+                self.terms = {int(k): v for k, v in json.load(f).items()}
+        else:
+            self._init_default_terms()
+
+        if os.path.exists(USERS_FILE):
+            with open(USERS_FILE, 'r', encoding='utf-8') as f:
+                self.users = {int(k): v for k, v in json.load(f).items()}
+        else:
+            self.users = {}
+
+    def _save_terms(self):
+        with open(TERMS_FILE, 'w', encoding='utf-8') as f:
+            json.dump(self.terms, f, ensure_ascii=False, indent=2)
+
+    def _save_users(self):
+        with open(USERS_FILE, 'w', encoding='utf-8') as f:
+            json.dump(self.users, f, ensure_ascii=False, indent=2)
+
+    def _init_default_terms(self):
+        default_terms = {
+            1: {'id': 1, 'term': 'исковая давность', 'definition': 'Срок для защиты права по иску.', 'subject': 'Право', 'source': 'ГК РФ'},
+            2: {'id': 2, 'term': 'митохондрия', 'definition': 'Энергетическая станция клетки.', 'subject': 'Биология', 'source': 'Учебник'},
+            3: {'id': 3, 'term': 'алгоритм', 'definition': 'Последовательность действий для решения задачи.', 'subject': 'Информатика', 'source': 'Учебник'},
+            4: {'id': 4, 'term': 'презумпция невиновности', 'definition': 'Обвиняемый невиновен, пока вина не доказана.', 'subject': 'Право', 'source': 'Конституция'},
+            5: {'id': 5, 'term': 'фотосинтез', 'definition': 'Превращение света в энергию у растений.', 'subject': 'Биология', 'source': 'Учебник'},
+            6: {'id': 6, 'term': 'компиляция', 'definition': 'Преобразование кода в машинный язык.', 'subject': 'Информатика', 'source': 'Учебник'},
+        }
+        self.terms = default_terms
+        self._save_terms()
 
     async def connect(self):
-        self.pool = await asyncpg.create_pool(**DB_CONFIG, min_size=1, max_size=10)
-        await self._init_tables()
-
-    async def _init_tables(self):
-        async with self.pool.acquire() as conn:
-            await conn.execute('''
-                CREATE TABLE IF NOT EXISTS terms (
-                    id SERIAL PRIMARY KEY, term VARCHAR(255) UNIQUE NOT NULL,
-                    definition TEXT NOT NULL, simple_definition TEXT, etymology TEXT,
-                    example TEXT, subject VARCHAR(50), related_terms TEXT[], source VARCHAR(255)
-                );
-                CREATE TABLE IF NOT EXISTS users (
-                    id SERIAL PRIMARY KEY, vk_id BIGINT UNIQUE NOT NULL,
-                    favorites INTEGER[] DEFAULT '{}', quiz_score INTEGER DEFAULT 0,
-                    quiz_taken INTEGER DEFAULT 0
-                );
-                CREATE TABLE IF NOT EXISTS search_history (
-                    id SERIAL PRIMARY KEY, user_id INTEGER REFERENCES users(id),
-                    term VARCHAR(255), searched_at TIMESTAMP DEFAULT NOW()
-                );
-            ''')
-            # Добавляем недостающие столбцы
-            await conn.execute('''
-                DO $$ BEGIN
-                    IF NOT EXISTS (SELECT 1 FROM information_schema.columns 
-                                   WHERE table_name='users' AND column_name='favorites') THEN
-                        ALTER TABLE users ADD COLUMN favorites INTEGER[] DEFAULT '{}';
-                    END IF;
-                    IF NOT EXISTS (SELECT 1 FROM information_schema.columns 
-                                   WHERE table_name='users' AND column_name='quiz_taken') THEN
-                        ALTER TABLE users ADD COLUMN quiz_taken INTEGER DEFAULT 0;
-                    END IF;
-                END $$;
-            ''')
-        print("✅ База данных готова")
+        print("✅ Хранилище данных готово (JSON)")
 
     async def get_term(self, term: str) -> Optional[Dict]:
-        async with self.pool.acquire() as conn:
-            row = await conn.fetchrow('SELECT * FROM terms WHERE term = $1', term.lower())
-            return dict(row) if row else None
+        term_lower = term.lower()
+        for t in self.terms.values():
+            if t['term'].lower() == term_lower:
+                return t.copy()
+        return None
 
     async def search_terms(self, query: str, limit=5) -> List[Dict]:
-        async with self.pool.acquire() as conn:
-            rows = await conn.fetch('SELECT term, definition, subject FROM terms WHERE term ILIKE $1 LIMIT $2', f'%{query}%', limit)
-            return [dict(r) for r in rows]
+        query_lower = query.lower()
+        results = []
+        for t in self.terms.values():
+            if query_lower in t['term'].lower():
+                results.append({'term': t['term'], 'definition': t['definition'], 'subject': t.get('subject', '')})
+                if len(results) >= limit:
+                    break
+        return results
 
     async def get_all_terms(self, limit=100) -> List[Dict]:
-        async with self.pool.acquire() as conn:
-            rows = await conn.fetch('SELECT * FROM terms LIMIT $1', limit)
-            return [dict(r) for r in rows]
+        return list(self.terms.values())[:limit]
 
     async def get_random_term(self, subject=None) -> Optional[Dict]:
-        async with self.pool.acquire() as conn:
-            if subject:
-                row = await conn.fetchrow('SELECT * FROM terms WHERE subject = $1 ORDER BY RANDOM() LIMIT 1', subject)
-            else:
-                row = await conn.fetchrow('SELECT * FROM terms ORDER BY RANDOM() LIMIT 1')
-            return dict(row) if row else None
+        terms = list(self.terms.values())
+        if subject:
+            terms = [t for t in terms if t.get('subject') == subject]
+        if not terms:
+            return None
+        return random.choice(terms).copy()
 
     async def get_user(self, vk_id: int) -> Dict:
-        async with self.pool.acquire() as conn:
-            row = await conn.fetchrow('SELECT * FROM users WHERE vk_id = $1', vk_id)
-            if not row:
-                await conn.execute('INSERT INTO users (vk_id) VALUES ($1)', vk_id)
-                row = await conn.fetchrow('SELECT * FROM users WHERE vk_id = $1', vk_id)
-            return dict(row)
+        if vk_id not in self.users:
+            self.users[vk_id] = {'vk_id': vk_id, 'favorites': [], 'quiz_score': 0, 'quiz_taken': 0}
+            self._save_users()
+        return self.users[vk_id].copy()
 
     async def add_favorite(self, vk_id: int, term_id: int) -> bool:
-        async with self.pool.acquire() as conn:
-            user = await self.get_user(vk_id)
-            favs = user.get('favorites', [])
-            if term_id not in favs:
-                favs.append(term_id)
-                await conn.execute('UPDATE users SET favorites = $1 WHERE vk_id = $2', favs, vk_id)
-                return True
-            return False
+        user = await self.get_user(vk_id)
+        if term_id not in user['favorites']:
+            user['favorites'].append(term_id)
+            self.users[vk_id] = user
+            self._save_users()
+            return True
+        return False
 
     async def remove_favorite(self, vk_id: int, term_id: int) -> bool:
-        async with self.pool.acquire() as conn:
-            user = await self.get_user(vk_id)
-            favs = user.get('favorites', [])
-            if term_id in favs:
-                favs.remove(term_id)
-                await conn.execute('UPDATE users SET favorites = $1 WHERE vk_id = $2', favs, vk_id)
-                return True
-            return False
+        user = await self.get_user(vk_id)
+        if term_id in user['favorites']:
+            user['favorites'].remove(term_id)
+            self.users[vk_id] = user
+            self._save_users()
+            return True
+        return False
 
     async def get_favorites(self, vk_id: int) -> List[Dict]:
-        async with self.pool.acquire() as conn:
-            user = await self.get_user(vk_id)
-            favs = user.get('favorites', [])
-            if not favs:
-                return []
-            rows = await conn.fetch('SELECT * FROM terms WHERE id = ANY($1::int[])', favs)
-            return [dict(r) for r in rows]
+        user = await self.get_user(vk_id)
+        return [self.terms[tid].copy() for tid in user['favorites'] if tid in self.terms]
 
     async def get_term_by_id(self, term_id: int) -> Optional[Dict]:
-        async with self.pool.acquire() as conn:
-            row = await conn.fetchrow('SELECT * FROM terms WHERE id = $1', term_id)
-            return dict(row) if row else None
+        return self.terms.get(term_id, {}).copy() if term_id in self.terms else None
 
     async def update_quiz_score(self, vk_id: int, score: int, total: int):
-        async with self.pool.acquire() as conn:
-            user = await self.get_user(vk_id)
-            await conn.execute('UPDATE users SET quiz_score = $1, quiz_taken = $2 WHERE vk_id = $3',
-                               user.get('quiz_score', 0) + score, user.get('quiz_taken', 0) + 1, vk_id)
+        user = await self.get_user(vk_id)
+        user['quiz_score'] = user.get('quiz_score', 0) + score
+        user['quiz_taken'] = user.get('quiz_taken', 0) + 1
+        self.users[vk_id] = user
+        self._save_users()
 
     async def get_term_count(self, subject=None) -> int:
-        async with self.pool.acquire() as conn:
-            if subject:
-                row = await conn.fetchrow('SELECT COUNT(*) FROM terms WHERE subject = $1', subject)
-            else:
-                row = await conn.fetchrow('SELECT COUNT(*) FROM terms')
-            return row['count'] if row else 0
+        if subject:
+            return len([t for t in self.terms.values() if t.get('subject') == subject])
+        return len(self.terms)
 
     async def save_search(self, vk_id: int, term: str):
-        async with self.pool.acquire() as conn:
-            user = await self.get_user(vk_id)
-            await conn.execute('INSERT INTO search_history (user_id, term) VALUES ($1, $2)', user['id'], term)
-
+        pass
 
 db = Database()
 
-
-# ============================================================
-# ТЕСТ
-# ============================================================
 class Quiz:
     def __init__(self, user_id: int):
         self.user_id = user_id
@@ -237,10 +214,6 @@ class Quiz:
             msg += "💡 Пройдите тест до конца!"
         return msg
 
-
-# ============================================================
-# ОСНОВНОЙ БОТ
-# ============================================================
 class LexiBot:
     def __init__(self):
         self.vk = vk_api.VkApi(token=VK_TOKEN).get_api()
@@ -325,12 +298,11 @@ class LexiBot:
     async def handle_favorites(self, user_id):
         favs = await db.get_favorites(user_id)
         if not favs:
-            self.send(user_id, "📭 *У вас пока нет избранных терминов.*\n\n💡 Чтобы добавить, нажмите ⭐ под определением.", self.main_kb())
+            self.send(user_id, "📭 *У вас пока нет избранных терминов.*", self.main_kb())
             return
         msg = "📚 *Избранные термины:*\n\n"
         for i, t in enumerate(favs, 1):
             msg += f"{i}. *{t['term'].title()}* ({t.get('subject', '—')})\n"
-        msg += "\n💡 Нажмите ❌ Удалить под термином, чтобы убрать из избранного."
         self.send(user_id, msg, self.main_kb())
 
     async def handle_favorite_action(self, user_id, text):
@@ -360,7 +332,7 @@ class LexiBot:
             return
         self.quizzes[user_id] = q
         qq = q.current_q()
-        self.send(user_id, f"📝 *Вопрос 1/{q.total}*\n\n{qq['definition']}\n\nВыберите ответ:", self.quiz_kb(qq['options']))
+        self.send(user_id, f"📝 *Вопрос 1/{q.total}*\n\n{qq['definition']}", self.quiz_kb(qq['options']))
 
     async def handle_quiz_answer(self, user_id, answer):
         q = self.quizzes.get(user_id)
@@ -383,11 +355,10 @@ class LexiBot:
             del self.quizzes[user_id]
         else:
             qq = q.current_q()
-            self.send(user_id, f"📝 *Вопрос {q.current+1}/{q.total}*\n\n{qq['definition']}\n\nВыберите ответ:", self.quiz_kb(qq['options']))
+            self.send(user_id, f"📝 *Вопрос {q.current+1}/{q.total}*\n\n{qq['definition']}", self.quiz_kb(qq['options']))
 
     async def run(self):
         await db.connect()
-        await self.load_terms()
         print(f"🤖 LexiBot запущен | Терминов: {await db.get_term_count()}")
         for event in self.lp.listen():
             if event.type == VkBotEventType.MESSAGE_NEW:
@@ -401,7 +372,7 @@ class LexiBot:
                     continue
                 if text in ('/start', '🏠 Главное меню'):
                     cnt = await db.get_term_count()
-                    self.send(user_id, f"👋 *LexiBot*\n📚 {cnt} терминов\n🔍 Введи термин или используй кнопки!", self.main_kb())
+                    self.send(user_id, f"👋 *LexiBot*\n📚 {cnt} терминов", self.main_kb())
                 elif text == '🔍 Поиск':
                     self.send(user_id, "✏️ Введите термин:", self.main_kb())
                 elif text == '🎲 Случайный':
@@ -420,24 +391,9 @@ class LexiBot:
                 elif text == '📝 Тест':
                     await self.handle_quiz_start(user_id)
                 elif text in ('❓ Помощь', '/help'):
-                    self.send(user_id, "🔍 Поиск термина\n🎲 Случайный термин\n📚 Избранное\n📝 Тест\n📖 Предметы", self.main_kb())
+                    self.send(user_id, "🔍 Поиск\n🎲 Случайный\n📚 Избранное\n📝 Тест", self.main_kb())
                 elif text and not text.startswith('/'):
                     await self.handle_search(user_id, text)
-
-    async def load_terms(self):
-        if await db.get_term_count() > 0:
-            return
-        terms = [
-            {'term': 'исковая давность', 'definition': 'Срок для защиты права по иску.', 'subject': 'Право', 'source': 'ГК РФ'},
-            {'term': 'митохондрия', 'definition': 'Энергетическая станция клетки.', 'subject': 'Биология', 'source': 'Учебник'},
-            {'term': 'алгоритм', 'definition': 'Последовательность действий для решения задачи.', 'subject': 'Информатика', 'source': 'Учебник'},
-            {'term': 'презумпция невиновности', 'definition': 'Обвиняемый невиновен, пока вина не доказана.', 'subject': 'Право', 'source': 'Конституция'},
-            {'term': 'фотосинтез', 'definition': 'Превращение света в энергию у растений.', 'subject': 'Биология', 'source': 'Учебник'},
-            {'term': 'компиляция', 'definition': 'Преобразование кода в машинный язык.', 'subject': 'Информатика', 'source': 'Учебник'},
-        ]
-        for t in terms:
-            await db.add_term(t)
-
 
 async def main():
     bot = LexiBot()
@@ -446,7 +402,7 @@ async def main():
 if __name__ == '__main__':
     if not os.path.exists('.env'):
         with open('.env', 'w') as f:
-            f.write("VK_TOKEN=ваш_токен\nGROUP_ID=123456789\nDB_HOST=localhost\nDB_PORT=5432\nDB_USER=postgres\nDB_PASSWORD=пароль\nDB_NAME=lexibot")
+            f.write("VK_TOKEN=ваш_токен\nGROUP_ID=123456789")
         print("📄 Создан .env. Заполните его!")
         exit(0)
     try:
